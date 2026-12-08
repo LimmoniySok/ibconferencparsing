@@ -160,7 +160,17 @@ def send_telegram(conf: dict):
 
 def main():
     seen = load_seen()
-    candidates = fetch_konferencii() + fetch_lomonosov()
+    
+    def main():
+    seen = load_seen()
+    candidates = [
+        (
+            "https://example.com/test-ib-conf-2026",
+            "Всероссийская научная конференция студентов и молодых учёных «Кибербезопасность и защита информации 2026». "
+            "Место проведения: Россия, г. Воронеж, ВГУ. Дата проведения: 25.12.2026. "
+            "Формат участия: очный и дистанционный (онлайн-доклад по ВКС)."
+        )
+    ]
 
     for url, text in candidates:
         uid = hashlib.md5(url.encode()).hexdigest()
