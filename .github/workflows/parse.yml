@@ -1,0 +1,39 @@
+name: Daily IB Conferences Parser
+
+on:
+  schedule:
+    - cron: '0 13 * * *'  # Запуск каждый день в 16:00 по МСК (13:00 UTC)
+  workflow_dispatch:      # Кнопка ручного запуска для проверки
+
+permissions:
+  contents: write
+
+jobs:
+  run-parser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install httpx beautifulsoup4 google-genai gspread
+
+      - name: Run parser
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CREDS: ${{ secrets.GOOGLE_CREDS }}
+        run: python main.py
+
+      - name: Commit updated seen.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen conferences" && git push)
