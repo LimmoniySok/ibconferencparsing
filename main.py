@@ -160,9 +160,6 @@ def send_telegram(conf: dict):
 
 def main():
     seen = load_seen()
-    
-    def main():
-    seen = load_seen()
     candidates = [
         (
             "https://example.com/test-ib-conf-2026",
@@ -175,19 +172,24 @@ def main():
     for url, text in candidates:
         uid = hashlib.md5(url.encode()).hexdigest()
         if uid in seen:
+            print(f"Пропущено (уже в seen.json): {url}")
             continue
 
-        seen.add(uid)
         result = analyze_with_gemini(text, url)
+        print("Ответ Gemini:", result)
         if not result or not result.get("is_relevant"):
             continue
 
+        seen.add(uid)
+
         try:
             append_to_sheets(result)
+            print("Успешно записано в Google Таблицу")
         except Exception as e:
             print(f"Ошибка записи в Google Sheets: {e}")
 
-        send_telegram(result)
+        resp = send_telegram(result)
+        print("Ответ Telegram:", resp)
 
     save_seen(seen)
 
