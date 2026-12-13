@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import json
 import hashlib
 import httpx
@@ -9,6 +10,7 @@ from ddgs import DDGS
 from google import genai
 from google.genai import types
 
+# --- НАСТРОЙКИ ИЗ GITHUB SECRETS ---
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -18,6 +20,18 @@ SPREADSHEET_NAME = "Научные конференции ИБ 2026"
 STATE_FILE = "seen.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
+# Первичный фильтр ключевых слов до вызова нейросети (чтобы не тратить лимит API на новости)
+EVENT_WORDS = (
+    "конференц", "форум", "хакатон", "ctf", "лекц",
+    "соревнован", "олимпиад", "школ", "турнир", "митап", "съезд"
+)
+TOPIC_WORDS = (
+    "безопасност", "кибер", "крипто", "защит", "информац",
+    "уязвим", "атак", "сетев", "ии", "искусственн", "ai",
+    "ctf", "хакатон", "пентест", "форензик", "ит", "it", "программ"
+)
+
+# Актуальный список публичных Telegram-каналов
 TG_CHANNELS = [
     "universityNeimark",   # Неймарк (Нижний Новгород, ИТ/ИБ)
     "itmoru",              # Университет ИТМО
@@ -27,7 +41,7 @@ TG_CHANNELS = [
     "iteventsrus",         # ИТ-мероприятия России
     "itmeeting",           # Анонсы ИТ-конференций
     "sevsu_live",          # СевГУ (Севастополь)
-    "vernadskycfu",       # КФУ им. В.И. Вернадского (Симферополь)
+    "vernadskycfu",        # КФУ им. В.И. Вернадского (Симферополь)
     "kubstu_official",     # КубГТУ (Краснодар)
     "sfedu_official",      # ЮФУ (Ростов-на-Дону / Таганрог)
     "mtuci_official",      # МТУСИ (Москва, ИБ и связь)
@@ -37,6 +51,7 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 def load_state() -> dict:
+    """Загружает историю ссылок, заголовков и счётчик найденных конференций."""
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -51,12 +66,14 @@ def load_state() -> dict:
 
 
 def save_state(state: dict):
+    """Сохраняет обновлённое состояние в seen.json."""
     state["titles"] = state["titles"][-300:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
 def make_title_fingerprint(title: str, date_str: str) -> str:
+    """Создаёт нормализованный отпечаток события для отсева дублей из разных каналов."""
     clean = re.sub(r"[^а-яa-z0-9]", "", title.lower())
     digits = re.sub(r"\D", "", date_str)[:8]
     raw = f"{clean[:45]}_{digits}"
@@ -64,6 +81,7 @@ def make_title_fingerprint(title: str, date_str: str) -> str:
 
 
 def analyze_with_gemini(text: str, url: str, recent_titles: list[str]) -> dict | None:
+    """Анализирует анонс через Gemini с учётом тематики ИБ, географии и дублей."""
     recent_block = "\n".join(f"- {t}" for t in recent_titles[-40:]) or "пока пусто"
 
     prompt = f"""
@@ -115,21 +133,22 @@ def analyze_with_gemini(text: str, url: str, recent_titles: list[str]) -> dict |
 
 
 def fetch_tg_channels() -> list[tuple[str, str]]:
-    """Забирает последние 8 постов из каждого Telegram-канала без жёсткого пре-фильтра."""
+    """Забирает последние 8 постов из каждого Telegram-канала с отсевом непрофильных новостей."""
     items = []
     for channel in TG_CHANNELS:
         try:
             r = httpx.get(f"https://t.me/s/{channel}", headers=HEADERS, timeout=15)
             soup = BeautifulSoup(r.text, "html.parser")
             messages = soup.select(".tgme_widget_message")[-8:]
-            print(f"Канал @{channel}: найдено постов {len(messages)}")
+            print(f"Канал @{channel}: проверено постов {len(messages)}")
             for msg in messages:
                 text_el = msg.select_one(".tgme_widget_message_text")
                 link_el = msg.select_one("a.tgme_widget_message_date")
                 if not text_el or not link_el:
                     continue
                 text = text_el.get_text(" ", strip=True)
-                if len(text) > 80:
+                low = text.lower()
+                if len(text) > 80 and any(w in low for w in EVENT_WORDS) and any(t in low for t in TOPIC_WORDS):
                     items.append((link_el["href"], text))
         except Exception as e:
             print(f"Ошибка TG канала {channel}: {e}")
@@ -147,7 +166,7 @@ def fetch_search_universities() -> list[tuple[str, str]]:
     try:
         with DDGS() as ddgs:
             for q in queries:
-                for res in ddgs.text(q, region="ru-ru", timelimit="w", max_results=8):
+                for res in ddgs.text(q, region="ru-ru", timelimit="w", max_results=6):
                     url = res.get("href", "")
                     snippet = f"{res.get('title', '')}. {res.get('body', '')}"
                     if not url:
@@ -170,6 +189,9 @@ def fetch_aggregators() -> list[tuple[str, str]]:
         r = httpx.get("https://konferencii.ru/", headers=HEADERS, timeout=20)
         soup = BeautifulSoup(r.text, "html.parser")
         for a in soup.select("a[href*='/info/']")[:15]:
+            title = a.get_text(" ", strip=True).lower()
+            if not any(t in title for t in TOPIC_WORDS):
+                continue
             link = a["href"] if a["href"].startswith("http") else "https://konferencii.ru" + a["href"]
             detail = httpx.get(link, headers=HEADERS, timeout=15)
             items.append((link, BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)))
@@ -180,7 +202,8 @@ def fetch_aggregators() -> list[tuple[str, str]]:
         r = httpx.get("https://lomonosov-msu.ru/rus/event/all", headers=HEADERS, timeout=20)
         soup = BeautifulSoup(r.text, "html.parser")
         for a in soup.select("a[href*='/rus/event/']")[:15]:
-            if len(a.get_text(strip=True)) > 15:
+            title = a.get_text(" ", strip=True).lower()
+            if len(title) > 15 and any(t in title for t in TOPIC_WORDS):
                 link = a["href"] if a["href"].startswith("http") else "https://lomonosov-msu.ru" + a["href"]
                 detail = httpx.get(link, headers=HEADERS, timeout=15)
                 items.append((link, BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)))
@@ -190,6 +213,7 @@ def fetch_aggregators() -> list[tuple[str, str]]:
 
 
 def append_to_sheets(conf: dict):
+    """Записывает найденное мероприятие в Google Таблицу."""
     creds_dict = json.loads(GOOGLE_CREDS_JSON)
     gc = gspread.service_account_from_dict(creds_dict)
     sh = gc.open(SPREADSHEET_NAME).sheet1
@@ -205,6 +229,7 @@ def append_to_sheets(conf: dict):
 
 
 def send_daily_report(found_today: list[dict], total_found: int):
+    """Отправляет ежедневный итоговый отчёт в Telegram."""
     if not found_today:
         msg = (
             f"📭 <b>Сегодня ничего не нашёл</b>\n\n"
@@ -261,9 +286,14 @@ def main():
         if url_hash in seen_urls:
             continue
 
-        seen_urls.add(url_hash)
+        # Пауза 4.5 сек гарантирует <= 13 запросов в минуту (бесплатный лимит — 15 RPM)
+        time.sleep(4.5)
         result = analyze_with_gemini(text, url, recent_titles)
-        if not result or not result.get("is_relevant") or result.get("is_duplicate"):
+        if result is None:
+            continue
+
+        seen_urls.add(url_hash)
+        if not result.get("is_relevant") or result.get("is_duplicate"):
             continue
 
         title = result.get("title", "").strip()
