@@ -5,10 +5,12 @@ import json
 import hashlib
 import httpx
 import gspread
+import html
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 from google import genai
 from google.genai import types
+from datetime import datetime, timedelta, timezone
 
 # --- НАСТРОЙКИ ИЗ GITHUB SECRETS ---
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
@@ -20,7 +22,7 @@ SPREADSHEET_NAME = "Научные конференции ИБ 2026"
 STATE_FILE = "seen.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-# Первичный фильтр ключевых слов до вызова нейросети (чтобы не тратить лимит API на новости)
+# Первичный фильтр ключевых слов до вызова нейросети
 EVENT_WORDS = (
     "конференц", "форум", "хакатон", "ctf", "лекц",
     "соревнован", "олимпиад", "школ", "турнир", "митап", "съезд"
@@ -31,23 +33,19 @@ TOPIC_WORDS = (
     "ctf", "хакатон", "пентест", "форензик", "ит", "it", "программ"
 )
 
-# Актуальный список публичных Telegram-каналов
 TG_CHANNELS = [
-    "universityNeimark",   # Неймарк (Нижний Новгород, ИТ/ИБ)
-    "itmoru",              # Университет ИТМО
-    "confsci",             # Научные конференции (фильтруем только ИТ/ИБ)
-    "ctfnews",             # Соревнования CTF и мероприятия по ИБ
-    "cybersec_events",     # События по кибербезопасности
-    "iteventsrus",         # ИТ-мероприятия России
-    "itmeeting",           # Анонсы ИТ-конференций
-    "sevsu_live",          # СевГУ (Севастополь)
-    "vernadskycfu",        # КФУ им. В.И. Вернадского (Симферополь)
-    "kubstu_official",     # КубГТУ (Краснодар)
-    "sfedu_official",      # ЮФУ (Ростов-на-Дону / Таганрог)
-    "mtuci_official",      # МТУСИ (Москва, ИБ и связь)
+    "universityNeimark", "itmoru", "confsci", "ctfnews", "cybersec_events",
+    "iteventsrus", "itmeeting", "sevsu_live", "vernadskycfu",
+    "kubstu_official", "sfedu_official", "mtuci_official",
 ]
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+def get_msk_date() -> str:
+    """Возвращает сегодняшнюю дату по Москве в формате ДД.ММ.ГГГГ."""
+    # МСК = UTC+3
+    msk_time = datetime.now(timezone.utc) + timedelta(hours=3)
+    return msk_time.strftime("%d.%m.%Y")
 
 
 def load_state() -> dict:
@@ -73,26 +71,28 @@ def save_state(state: dict):
 
 
 def make_title_fingerprint(title: str, date_str: str) -> str:
-    """Создаёт нормализованный отпечаток события для отсева дублей из разных каналов."""
+    """Создаёт нормализованный отпечаток события для отсева дублей."""
     clean = re.sub(r"[^а-яa-z0-9]", "", title.lower())
     digits = re.sub(r"\D", "", date_str)[:8]
     raw = f"{clean[:45]}_{digits}"
     return hashlib.md5(raw.encode()).hexdigest()
 
 
-def analyze_with_gemini(text: str, url: str, recent_titles: list[str]) -> dict | None:
-    """Анализирует анонс через Gemini с учётом тематики ИБ, географии и дублей."""
+def analyze_with_gemini(text: str, url: str, recent_titles: list[str], today_msk: str) -> dict | None:
+    """Анализирует анонс через Gemini с учётом тематики ИБ, географии, дат и дублей."""
     recent_block = "\n".join(f"- {t}" for t in recent_titles[-40:]) or "пока пусто"
 
     prompt = f"""
 Ты — научный ассистент кафедры Информационной безопасности. Проанализируй текст поста/анонса и верни строго JSON.
+
+СЕГОДНЯШНЯЯ ДАТА (МСК): {today_msk}
 
 ПРАВИЛА ОТБОРА (is_relevant = true ТОЛЬКО если выполнены ВСЕ условия):
 1. ТИП И ТЕМАТИКА: Предстоящая научная конференция, студенческий форум, соревнование (CTF, хакатон) или полезная открытая лекция/школа строго в области:
    - информационной безопасности, кибербезопасности, криптографии, защиты данных, форензики, сетевой безопасности;
    - искусственного интеллекта (ИИ/ML), связанного с безопасностью, защитой моделей, анализом угроз или смежным профильным ИТ.
    Обычные новости вузов, поздравления, гуманитарные или непрофильные мероприятия — строго false.
-2. АКТУАЛЬНОСТЬ: Мероприятие ещё не прошло (дата проведения в будущем относительно середины декабря 2026 года или в 2027 году) и проводится в России (российский вуз, НИИ или ИТ-сообщество РФ).
+2. АКТУАЛЬНОСТЬ: Мероприятие ещё НЕ ПРОШЛО. Дата его окончания должна быть СТРОГО ПОЗЖЕ или РАВНА сегодняшней дате ({today_msk}). Если мероприятие уже прошло (даже вчера), ты ОБЯЗАН поставить is_relevant = false.
 3. ГЕОГРАФИЯ И ФОРМАТ УЧАСТИЯ:
    - Определи, есть ли дистанционный формат (онлайн, ВКС, видеоподключение, заочно с онлайн-выступлением).
    - Если площадка находится далеко от Центральной России (Урал, Сибирь, Дальний Восток) или это Северная Россия (Архангельск, Мурманск, СПб/Ленобласть без онлайна и т.п.), то ТОЛЬКО ОЧНОЕ мероприятие НЕ ПОДХОДИТ (ставь is_relevant = false). Пропускай такие регионы ТОЛЬКО если есть дистанционное / онлайн-подключение.
@@ -241,12 +241,24 @@ def send_daily_report(found_today: list[dict], total_found: int):
             f"🎯 <b>Ежедневный дайджест по ИБ / ИИ (+{len(found_today)} за сегодня)</b>\n"
         ]
         for idx, c in enumerate(found_today, 1):
-            remote_tag = "💻 Дистанционно" if c.get("has_remote") else f"📍 {c.get('city')}"
+            # Извлекаем данные и экранируем HTML-спецсимволы, чтобы Telegram не ломал разметку
+            safe_title = html.escape(str(c.get('title', 'Без названия')))
+            safe_topic = html.escape(str(c.get('topic', 'Информационная безопасность')))
+            safe_date = html.escape(str(c.get('date', 'Не указана')))
+            safe_remote_note = html.escape(str(c.get('remote_note', '')))
+            
+            # Проверяем, что URL валиден
+            raw_url = c.get('url', '')
+            safe_url = html.escape(raw_url) if raw_url else "#"
+            
+            remote_tag = "💻 Дистанционно" if c.get("has_remote") else f"📍 {html.escape(str(c.get('city', 'Оффлайн')))}"
+            
+            # Делаем название мероприятия кликабельным!
             lines.append(
-                f"<b>{idx}. {c.get('title')}</b>\n"
-                f"• <b>Тема:</b> {c.get('topic', 'Информационная безопасность')}\n"
-                f"• <b>Дата:</b> {c.get('date')} ({remote_tag} — {c.get('remote_note')})\n"
-                f"• <b>Источник:</b> <a href=\"{c.get('url')}\">перейти к посту / сайту</a>\n"
+                f"<b>{idx}. <a href=\"{safe_url}\">{safe_title}</a></b>\n"
+                f"• <b>Тема:</b> {safe_topic}\n"
+                f"• <b>Дата:</b> {safe_date} ({remote_tag} — {safe_remote_note})\n"
+                f"• <b>Источник:</b> <a href=\"{safe_url}\">🔗 Ссылка на пост / сайт</a>\n"
             )
         lines.append(f"📊 <b>Всего найдено за всё время: {total_found}</b>")
         msg = "\n".join(lines)
@@ -270,6 +282,10 @@ def main():
     seen_urls = set(state["urls"])
     recent_titles = list(state["titles"])
     total_found = int(state["total_found"])
+    
+    # Получаем сегодняшнюю дату по МСК
+    today_msk = get_msk_date()
+    print(f"Запуск парсера. Сегодняшняя дата по МСК: {today_msk}")
 
     seen_fingerprints = {
         hashlib.md5(re.sub(r"[^а-яa-z0-9]", "", t.lower())[:45].encode()).hexdigest()
@@ -288,7 +304,9 @@ def main():
 
         # Пауза 4.5 сек гарантирует <= 13 запросов в минуту (бесплатный лимит — 15 RPM)
         time.sleep(4.5)
-        result = analyze_with_gemini(text, url, recent_titles)
+        
+        # Передаем дату по МСК в анализатор
+        result = analyze_with_gemini(text, url, recent_titles, today_msk)
         if result is None:
             continue
 
