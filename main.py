@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import httpx
@@ -8,56 +9,106 @@ from ddgs import DDGS
 from google import genai
 from google.genai import types
 
+# --- НАСТРОЙКИ ИЗ GITHUB SECRETS ---
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 GOOGLE_CREDS_JSON = os.environ["GOOGLE_CREDS"]
 SPREADSHEET_NAME = "Научные конференции ИБ 2026"
 
-SEEN_FILE = "seen.json"
+STATE_FILE = "seen.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
+# Первичный фильтр ключевых слов до вызова нейросети
 IB_KEYWORDS = (
     "безопасност", "кибер", "крипто", "защит", "информац",
-    "уязвим", "атак", "сетев", "искусственн", "цифров", "программ", "ctf", "хакатон"
+    "уязвим", "атак", "сетев", "искусственн", "ии", "ai",
+    "ctf", "хакатон", "пентест", "форензик", "антифрод"
 )
 
-# Публичные Telegram-каналы агрегаторов и вузов (можно пополнять любыми юзернеймами)
+# Актуальный список публичных Telegram-каналов
 TG_CHANNELS = [
-    "iteventsrus",
-    "itmeeting",
-    "ctfnews",
-    "mephi_official",
-    "mtuci_official",
-    "itmo_news",
-    "innopolis_university",
-    "iritrtf_urfu",
+    "universityNeimark",   # Неймарк (Нижний Новгород, ИТ/ИБ)
+    "itmoru",              # Университет ИТМО
+    "confsci",             # Научные конференции (фильтруем только ИТ/ИБ)
+    "ctfnews",             # Соревнования CTF и мероприятия по ИБ
+    "cybersec_events",     # События по кибербезопасности
+    "iteventsrus",         # ИТ-мероприятия России
+    "itmeeting",           # Анонсы ИТ-конференций
+    "sevsu_live",          # СевГУ (Севастополь)
+    "vernadskycfu",       # КФУ им. В.И. Вернадского (Симферополь)
+    "kubstu_official",     # КубГТУ (Краснодар)
+    "sfedu_official",      # ЮФУ (Ростов-на-Дону / Таганрог)
+    "mtuci_official",      # МТУСИ (Москва, ИБ и связь)
 ]
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
-def load_seen() -> set:
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+def load_state() -> dict:
+    """Загружает историю ссылок, заголовков и счётчик найденных конференций."""
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            # Совместимость со старым форматом списка
+            if isinstance(data, list):
+                return {"urls": data, "titles": [], "total_found": 0}
+            return {
+                "urls": data.get("urls", []),
+                "titles": data.get("titles", []),
+                "total_found": data.get("total_found", 0),
+            }
+    return {"urls": [], "titles": [], "total_found": 0}
 
 
-def save_seen(seen: set):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(seen)), f, ensure_ascii=False, indent=2)
+def save_state(state: dict):
+    """Сохраняет обновлённое состояние в seen.json."""
+    # Храним последние 300 заголовков, чтобы промпт не раздувался
+    state["titles"] = state["titles"][-300:]
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def analyze_with_gemini(text: str, url: str) -> dict | None:
+def make_title_fingerprint(title: str, date_str: str) -> str:
+    """Создаёт нормализованный отпечаток события для отсева дублей из разных каналов."""
+    clean = re.sub(r"[^а-яa-z0-9]", "", title.lower())
+    # Берём первые 45 символов очищенного названия + цифры даты
+    digits = re.sub(r"\D", "", date_str)[:8]
+    raw = f"{clean[:45]}_{digits}"
+    return hashlib.md5(raw.encode()).hexdigest()
+
+
+def analyze_with_gemini(text: str, url: str, recent_titles: list[str]) -> dict | None:
+    """Анализирует анонс через Gemini с учётом тематики ИБ, географии и дублей."""
+    recent_block = "\n".join(f"- {t}" for t in recent_titles[-40:]) or "пока пусто"
+
     prompt = f"""
-Проанализируй анонс мероприятия. Верни строго JSON:
-- is_relevant (bool): true, ТОЛЬКО если мероприятие проводится в России (российский вуз, колледж, НИИ или ИТ-сообщество РФ), оно ещё НЕ прошло (дата актуальна на конец 2026 или 2027 год) И тематика подходит студентам кафедры Информационной безопасности (ИБ, кибербезопасность, криптография, защита данных, сети, ИТ, программирование). Иначе false.
-- city (str): Город проведения в России (если полностью дистанционно — "Онлайн").
+Ты — научный ассистент кафедры Информационной безопасности. Проанализируй текст анонса мероприятия и верни строго JSON.
+
+ПРАВИЛА ОТБОРА (is_relevant = true ТОЛЬКО если выполнены ВСЕ условия):
+1. ТИП И ТЕМАТИКА: Предстоящая научная конференция, студенческий форум, соревнование (CTF, хакатон) или полезная открытая лекция/школа строго в области:
+   - информационной безопасности, кибербезопасности, криптографии, защиты данных, форензики, сетевой безопасности;
+   - искусственного интеллекта (ИИ/ML), связанного с безопасностью, защитой моделей, анализом угроз или смежным профильным ИТ.
+   Обычные гуманитарные, экономические, медицинские или общие непрофильные мероприятия — строго false.
+2. АКТУАЛЬНОСТЬ: Мероприятие ещё не прошло (дата проведения в будущем относительно середины декабря 2026 года или в 2027 году) и проводится в России (российский вуз, НИИ или ИТ-сообщество РФ).
+3. ГЕОГРАФИЯ И ФОРМАТ УЧАСТИЯ (КРИТИЧЕСКИ ВАЖНО):
+   - Определи, есть ли дистанционный формат (онлайн, ВКС, видеоподключение, заочно с онлайн-выступлением).
+   - Если вуз/площадка находится далеко от Центральной России (например: Урал, Сибирь, Дальний Восток) или это Северная Россия (Архангельск, Мурманск, СПб/Ленобласть без онлайна и т.п.), то ТОЛЬКО ОЧНОЕ мероприятие НЕ ПОДХОДИТ (ставь is_relevant = false). Пропускай такие регионы ТОЛЬКО если есть дистанционное / онлайн-подключение.
+   - Для Центральной России (Москва, Воронеж, Нижний Новгород, Тула и т.д.) и Юга России (Крым, Севастополь, Симферополь, Краснодар, Ростов-на-Дону, Таганрог) подходит и дистанционный, и очный формат (но дистанционный всегда в приоритете).
+4. АНТИДУБЛЬ: Проверь список уже найденных ранее мероприятий ниже. Если это то же самое мероприятие (даже если текст переписан иначе или взят из другого канала), ставь is_duplicate = true.
+
+Уже найденные мероприятия:
+{recent_block}
+
+Верни JSON с полями:
+- is_relevant (bool)
+- is_duplicate (bool)
+- title (str): Краткое, чистое название мероприятия без лишнего капса.
+- topic (str): Краткая тема / направление (3–7 слов, например: "Кибербезопасность и защита ИИ-систем").
+- city (str): Город проведения в РФ (если полностью онлайн — "Онлайн").
 - date (str): Дата проведения в формате ДД.ММ.ГГГГ (или диапазон дат).
-- title (str): Очищенное название конференции/форума.
-- has_remote (bool): true, если явно указана возможность дистанционного / онлайн / заочного участия или доклада по ВКС, иначе false.
-- remote_note (str): Кратко формат участия (например: "Дистанционно по ВКС", "Очно и онлайн", "Только очно").
+- has_remote (bool): true, если есть дистанционное участие / ВКС, иначе false.
+- remote_note (str): Кратко формат (например: "Дистанционно (ВКС)", "Очно и дистанционно", "Только очно").
 
 Текст анонса:
 {text[:4000]}
@@ -93,7 +144,9 @@ def fetch_tg_channels() -> list[tuple[str, str]]:
                     continue
                 text = text_el.get_text(" ", strip=True)
                 low = text.lower()
-                if ("конференц" in low or "форум" in low or "хакатон" in low) and any(k in low for k in IB_KEYWORDS):
+                # Для узкопрофильных каналов по ИБ/CTF берём шире, для общих фильтруем по словам
+                is_event = any(w in low for w in ("конференц", "форум", "хакатон", "ctf", "лекц", "соревнован", "олимпиад", "школ"))
+                if is_event and any(k in low for k in IB_KEYWORDS):
                     items.append((link_el["href"], text))
         except Exception as e:
             print(f"Ошибка TG канала {channel}: {e}")
@@ -101,12 +154,12 @@ def fetch_tg_channels() -> list[tuple[str, str]]:
 
 
 def fetch_search_universities() -> list[tuple[str, str]]:
-    """Ищет свежие анонсы конференций по ИБ на сайтах вузов РФ."""
+    """Ищет свежие анонсы по вузам РФ, включая Крым, Севастополь и Краснодарский край."""
     items = []
     queries = [
-        'site:ru "научная конференция" "информационная безопасность" 2026 OR 2027',
-        'site:ru "научно-практическая конференция" "кибербезопасность" 2026 OR 2027',
-        'site:ict2go.ru "информационная безопасность" OR "кибербезопасность"',
+        'site:ru ("конференция" OR "хакатон" OR "лекция") ("информационная безопасность" OR "кибербезопасность") ("дистанционно" OR "онлайн" OR "ВКС") 2026 OR 2027',
+        '(site:sevsu.ru OR site:cfuv.ru OR site:kubstu.ru OR site:kubsu.ru OR site:sfedu.ru) ("конференция" OR "безопасность" OR "хакатон") 2026 OR 2027',
+        '(site:ict2go.ru OR site:ibcourses.ru) ("информационная безопасность" OR "кибербезопасность") 2026 OR 2027',
     ]
     try:
         with DDGS() as ddgs:
@@ -114,13 +167,14 @@ def fetch_search_universities() -> list[tuple[str, str]]:
                 for res in ddgs.text(q, region="ru-ru", timelimit="w", max_results=10):
                     url = res.get("href", "")
                     snippet = f"{res.get('title', '')}. {res.get('body', '')}"
-                    if url:
-                        try:
-                            page = httpx.get(url, headers=HEADERS, timeout=12, follow_redirects=True)
-                            full = BeautifulSoup(page.text, "html.parser").get_text(" ", strip=True)
-                            items.append((url, full if len(full) > 200 else snippet))
-                        except Exception:
-                            items.append((url, snippet))
+                    if not url:
+                        continue
+                    try:
+                        page = httpx.get(url, headers=HEADERS, timeout=12, follow_redirects=True)
+                        full = BeautifulSoup(page.text, "html.parser").get_text(" ", strip=True)
+                        items.append((url, full if len(full) > 200 else snippet))
+                    except Exception:
+                        items.append((url, snippet))
     except Exception as e:
         print(f"Ошибка поискового модуля: {e}")
     return items
@@ -129,7 +183,6 @@ def fetch_search_universities() -> list[tuple[str, str]]:
 def fetch_aggregators() -> list[tuple[str, str]]:
     """Парсит konferencii.ru и lomonosov-msu.ru."""
     items = []
-    # 1. konferencii.ru
     try:
         r = httpx.get("https://konferencii.ru/", headers=HEADERS, timeout=20)
         soup = BeautifulSoup(r.text, "html.parser")
@@ -142,7 +195,6 @@ def fetch_aggregators() -> list[tuple[str, str]]:
     except Exception as e:
         print(f"Ошибка konferencii.ru: {e}")
 
-    # 2. lomonosov-msu.ru
     try:
         r = httpx.get("https://lomonosov-msu.ru/rus/event/all", headers=HEADERS, timeout=20)
         soup = BeautifulSoup(r.text, "html.parser")
@@ -158,6 +210,7 @@ def fetch_aggregators() -> list[tuple[str, str]]:
 
 
 def append_to_sheets(conf: dict):
+    """Записывает найденное мероприятие в Google Таблицу."""
     creds_dict = json.loads(GOOGLE_CREDS_JSON)
     gc = gspread.service_account_from_dict(creds_dict)
     sh = gc.open(SPREADSHEET_NAME).sheet1
@@ -165,60 +218,104 @@ def append_to_sheets(conf: dict):
         conf.get("date", ""),
         conf.get("city", ""),
         conf.get("title", ""),
+        conf.get("topic", ""),
         "Да" if conf.get("has_remote") else "Нет",
         conf.get("remote_note", ""),
         conf.get("url", ""),
     ])
 
 
-def send_telegram(conf: dict):
-    remote_badge = (
-        f"💻 <b>Дистанционное участие: ДА</b> ({conf.get('remote_note')})"
-        if conf.get("has_remote")
-        else f"🏢 <b>Формат:</b> {conf.get('remote_note', 'уточняется')}"
-    )
-    msg = (
-        f"🎓 <b>Новая конференция по ИБ / ИТ</b>\n\n"
-        f"В г. <b>{conf.get('city')}</b> <b>{conf.get('date')}</b> пройдёт научная конференция "
-        f"«{conf.get('title')}».\n\n"
-        f"{remote_badge}\n"
-        f"🔗 <a href=\"{conf.get('url')}\">Перейти к анонсу и регистрации</a>"
-    )
-    httpx.post(
-        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-        json={
-            "chat_id": TG_CHAT_ID,
-            "text": msg,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=15,
-    )
+def send_daily_report(found_today: list[dict], total_found: int):
+    """Отправляет ежедневный итоговый отчёт в Telegram (даже если ничего не найдено)."""
+    if not found_today:
+        msg = (
+            f"📭 <b>Сегодня ничего не нашёл</b>\n\n"
+            f"Проверил все каналы, агрегаторы и сайты вузов — новых подходящих конференций, лекций или CTF по ИБ пока нет.\n"
+            f"📊 Всего в копилке кафедры: <b>{total_found}</b>"
+        )
+    else:
+        lines = [
+            f"🎯 <b>Ежедневный дайджест по ИБ / ИИ (+{len(found_today)} за сегодня)</b>\n"
+        ]
+        for idx, c in enumerate(found_today, 1):
+            remote_tag = "💻 Дистанционно" if c.get("has_remote") else f"📍 {c.get('city')}"
+            lines.append(
+                f"<b>{idx}. {c.get('title')}</b>\n"
+                f"• <b>Тема:</b> {c.get('topic', 'Информационная безопасность')}\n"
+                f"• <b>Дата:</b> {c.get('date')} ({remote_tag} — {c.get('remote_note')})\n"
+                f"• <b>Источник:</b> <a href=\"{c.get('url')}\">перейти к посту / сайту</a>\n"
+            )
+        lines.append(f"📊 <b>Всего найдено за всё время: {total_found}</b>")
+        msg = "\n".join(lines)
+
+    # Telegram ограничивает длину одного сообщения 4096 символами
+    for chunk_start in range(0, len(msg), 4000):
+        httpx.post(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TG_CHAT_ID,
+                "text": msg[chunk_start:chunk_start + 4000],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
 
 
 def main():
-    seen = load_seen()
+    state = load_state()
+    seen_urls = set(state["urls"])
+    recent_titles = list(state["titles"])
+    total_found = int(state["total_found"])
+
+    # Храним отпечатки уже принятых событий в рамках прогона и истории
+    seen_fingerprints = {
+        hashlib.md5(re.sub(r"[^а-яa-z0-9]", "", t.lower())[:45].encode()).hexdigest()
+        for t in recent_titles
+    }
+
     candidates = fetch_aggregators() + fetch_tg_channels() + fetch_search_universities()
-    print(f"Найдено кандидатов до проверки Gemini: {len(candidates)}")
+    print(f"Собрано кандидатов до проверки Gemini: {len(candidates)}")
+
+    found_today = []
 
     for url, text in candidates:
-        uid = hashlib.md5(url.encode()).hexdigest()
-        if uid in seen:
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        if url_hash in seen_urls:
             continue
 
-        seen.add(uid)
-        result = analyze_with_gemini(text, url)
-        if not result or not result.get("is_relevant"):
+        seen_urls.add(url_hash)
+        result = analyze_with_gemini(text, url, recent_titles)
+        if not result or not result.get("is_relevant") or result.get("is_duplicate"):
             continue
+
+        title = result.get("title", "").strip()
+        date_str = result.get("date", "")
+        fp = make_title_fingerprint(title, date_str)
+        title_only_fp = hashlib.md5(re.sub(r"[^а-яa-z0-9]", "", title.lower())[:45].encode()).hexdigest()
+
+        if fp in seen_fingerprints or title_only_fp in seen_fingerprints:
+            print(f"Отсеян дубль из другого источника: {title}")
+            continue
+
+        seen_fingerprints.add(fp)
+        seen_fingerprints.add(title_only_fp)
+        recent_titles.append(f"{title} ({date_str}, {result.get('city', '')})")
+
+        found_today.append(result)
+        total_found += 1
 
         try:
             append_to_sheets(result)
         except Exception as e:
-            print(f"Ошибка Google Sheets: {e}")
+            print(f"Ошибка записи в Google Sheets: {e}")
 
-        send_telegram(result)
+    send_daily_report(found_today, total_found)
 
-    save_seen(seen)
+    state["urls"] = sorted(list(seen_urls))
+    state["titles"] = recent_titles
+    state["total_found"] = total_found
+    save_state(state)
 
 
 if __name__ == "__main__":
