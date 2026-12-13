@@ -21,7 +21,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install httpx beautifulsoup4 google-genai gspread
+        run: pip install httpx beautifulsoup4 google-genai gspread ddgs
 
       - name: Run parser
         env:
