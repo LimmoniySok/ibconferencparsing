@@ -4,10 +4,10 @@ import hashlib
 import httpx
 import gspread
 from bs4 import BeautifulSoup
+from ddgs import DDGS
 from google import genai
 from google.genai import types
 
-# --- НАСТРОЙКИ ИЗ GITHUB SECRETS ---
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -17,11 +17,22 @@ SPREADSHEET_NAME = "Научные конференции ИБ 2026"
 SEEN_FILE = "seen.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-# Первичный фильтр по словам до вызова нейросети
 IB_KEYWORDS = (
     "безопасност", "кибер", "крипто", "защит", "информац",
-    "уязвим", "атак", "сетев", "искусственн", "цифров", "программ"
+    "уязвим", "атак", "сетев", "искусственн", "цифров", "программ", "ctf", "хакатон"
 )
+
+# Публичные Telegram-каналы агрегаторов и вузов (можно пополнять любыми юзернеймами)
+TG_CHANNELS = [
+    "iteventsrus",
+    "itmeeting",
+    "ctfnews",
+    "mephi_official",
+    "mtuci_official",
+    "itmo_news",
+    "innopolis_university",
+    "iritrtf_urfu",
+]
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -39,14 +50,12 @@ def save_seen(seen: set):
 
 
 def analyze_with_gemini(text: str, url: str) -> dict | None:
-    """Проверяет анонс через бесплатный Gemini API."""
     prompt = f"""
-Проанализируй анонс научной конференции или студенческого мероприятия.
-Верни JSON со следующими полями:
-- is_relevant (bool): true, ТОЛЬКО если мероприятие проводится в России (российский вуз, колледж или НИИ) И тематика подходит студентам кафедры Информационной безопасности (ИБ, кибербезопасность, криптография, защита данных, сети, ИТ, программирование). Иначе false.
-- city (str): Город проведения в России (если полностью дистанционно — напиши "Онлайн").
+Проанализируй анонс мероприятия. Верни строго JSON:
+- is_relevant (bool): true, ТОЛЬКО если мероприятие проводится в России (российский вуз, колледж, НИИ или ИТ-сообщество РФ), оно ещё НЕ прошло (дата актуальна на конец 2026 или 2027 год) И тематика подходит студентам кафедры Информационной безопасности (ИБ, кибербезопасность, криптография, защита данных, сети, ИТ, программирование). Иначе false.
+- city (str): Город проведения в России (если полностью дистанционно — "Онлайн").
 - date (str): Дата проведения в формате ДД.ММ.ГГГГ (или диапазон дат).
-- title (str): Очищенное название конференции без лишнего капса и кавычек.
+- title (str): Очищенное название конференции/форума.
 - has_remote (bool): true, если явно указана возможность дистанционного / онлайн / заочного участия или доклада по ВКС, иначе false.
 - remote_note (str): Кратко формат участия (например: "Дистанционно по ВКС", "Очно и онлайн", "Только очно").
 
@@ -66,59 +75,89 @@ def analyze_with_gemini(text: str, url: str) -> dict | None:
         data["url"] = url
         return data
     except Exception as e:
-        print(f"Ошибка Gemini API для {url}: {e}")
+        print(f"Ошибка Gemini для {url}: {e}")
         return None
 
 
-def fetch_konferencii() -> list[tuple[str, str]]:
-    """Собирает ссылки и тексты свежих конференций с konferencii.ru."""
+def fetch_tg_channels() -> list[tuple[str, str]]:
+    """Парсит веб-версии публичных Telegram-каналов t.me/s/..."""
     items = []
-    try:
-        r = httpx.get("https://konferencii.ru/", headers=HEADERS, timeout=20)
-        soup = BeautifulSoup(r.text, "html.parser")
-        for block in soup.select(".konf_item, .item"):
-            preview = block.get_text(" ", strip=True).lower()
-            if "россия" not in preview:
-                continue
-            if not any(k in preview for k in IB_KEYWORDS):
-                continue
-            a = block.find("a", href=True)
-            if not a:
-                continue
-            link = a["href"]
-            if not link.startswith("http"):
-                link = "https://konferencii.ru" + link
-            detail = httpx.get(link, headers=HEADERS, timeout=20)
-            full_text = BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)
-            items.append((link, full_text))
-    except Exception as e:
-        print(f"Ошибка парсинга konferencii.ru: {e}")
+    for channel in TG_CHANNELS:
+        try:
+            r = httpx.get(f"https://t.me/s/{channel}", headers=HEADERS, timeout=15)
+            soup = BeautifulSoup(r.text, "html.parser")
+            for msg in soup.select(".tgme_widget_message"):
+                text_el = msg.select_one(".tgme_widget_message_text")
+                link_el = msg.select_one("a.tgme_widget_message_date")
+                if not text_el or not link_el:
+                    continue
+                text = text_el.get_text(" ", strip=True)
+                low = text.lower()
+                if ("конференц" in low or "форум" in low or "хакатон" in low) and any(k in low for k in IB_KEYWORDS):
+                    items.append((link_el["href"], text))
+        except Exception as e:
+            print(f"Ошибка TG канала {channel}: {e}")
     return items
 
 
-def fetch_lomonosov() -> list[tuple[str, str]]:
-    """Собирает свежие мероприятия с портала МГУ lomonosov-msu.ru."""
+def fetch_search_universities() -> list[tuple[str, str]]:
+    """Ищет свежие анонсы конференций по ИБ на сайтах вузов РФ."""
     items = []
+    queries = [
+        'site:ru "научная конференция" "информационная безопасность" 2026 OR 2027',
+        'site:ru "научно-практическая конференция" "кибербезопасность" 2026 OR 2027',
+        'site:ict2go.ru "информационная безопасность" OR "кибербезопасность"',
+    ]
+    try:
+        with DDGS() as ddgs:
+            for q in queries:
+                for res in ddgs.text(q, region="ru-ru", timelimit="w", max_results=10):
+                    url = res.get("href", "")
+                    snippet = f"{res.get('title', '')}. {res.get('body', '')}"
+                    if url:
+                        try:
+                            page = httpx.get(url, headers=HEADERS, timeout=12, follow_redirects=True)
+                            full = BeautifulSoup(page.text, "html.parser").get_text(" ", strip=True)
+                            items.append((url, full if len(full) > 200 else snippet))
+                        except Exception:
+                            items.append((url, snippet))
+    except Exception as e:
+        print(f"Ошибка поискового модуля: {e}")
+    return items
+
+
+def fetch_aggregators() -> list[tuple[str, str]]:
+    """Парсит konferencii.ru и lomonosov-msu.ru."""
+    items = []
+    # 1. konferencii.ru
+    try:
+        r = httpx.get("https://konferencii.ru/", headers=HEADERS, timeout=20)
+        soup = BeautifulSoup(r.text, "html.parser")
+        for a in soup.select("a[href*='/info/']"):
+            title = a.get_text(" ", strip=True)
+            if any(k in title.lower() for k in IB_KEYWORDS):
+                link = a["href"] if a["href"].startswith("http") else "https://konferencii.ru" + a["href"]
+                detail = httpx.get(link, headers=HEADERS, timeout=15)
+                items.append((link, BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)))
+    except Exception as e:
+        print(f"Ошибка konferencii.ru: {e}")
+
+    # 2. lomonosov-msu.ru
     try:
         r = httpx.get("https://lomonosov-msu.ru/rus/event/all", headers=HEADERS, timeout=20)
         soup = BeautifulSoup(r.text, "html.parser")
         for a in soup.select("a[href*='/rus/event/']"):
             title = a.get_text(" ", strip=True)
-            if len(title) < 15 or not any(k in title.lower() for k in IB_KEYWORDS):
-                continue
-            link = a["href"]
-            if not link.startswith("http"):
-                link = "https://lomonosov-msu.ru" + link
-            detail = httpx.get(link, headers=HEADERS, timeout=20)
-            full_text = BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)
-            items.append((link, full_text))
+            if len(title) > 15 and any(k in title.lower() for k in IB_KEYWORDS):
+                link = a["href"] if a["href"].startswith("http") else "https://lomonosov-msu.ru" + a["href"]
+                detail = httpx.get(link, headers=HEADERS, timeout=15)
+                items.append((link, BeautifulSoup(detail.text, "html.parser").get_text(" ", strip=True)))
     except Exception as e:
-        print(f"Ошибка парсинга lomonosov-msu.ru: {e}")
+        print(f"Ошибка lomonosov-msu.ru: {e}")
     return items
 
 
 def append_to_sheets(conf: dict):
-    """Добавляет строку в Google Таблицу."""
     creds_dict = json.loads(GOOGLE_CREDS_JSON)
     gc = gspread.service_account_from_dict(creds_dict)
     sh = gc.open(SPREADSHEET_NAME).sheet1
@@ -128,12 +167,11 @@ def append_to_sheets(conf: dict):
         conf.get("title", ""),
         "Да" if conf.get("has_remote") else "Нет",
         conf.get("remote_note", ""),
-        conf.get("url", "")
+        conf.get("url", ""),
     ])
 
 
 def send_telegram(conf: dict):
-    """Отправляет готовый анонс в Telegram."""
     remote_badge = (
         f"💻 <b>Дистанционное участие: ДА</b> ({conf.get('remote_note')})"
         if conf.get("has_remote")
@@ -152,15 +190,16 @@ def send_telegram(conf: dict):
             "chat_id": TG_CHAT_ID,
             "text": msg,
             "parse_mode": "HTML",
-            "disable_web_page_preview": True
+            "disable_web_page_preview": True,
         },
-        timeout=15
+        timeout=15,
     )
 
 
 def main():
     seen = load_seen()
-    candidates = fetch_konferencii() + fetch_lomonosov()
+    candidates = fetch_aggregators() + fetch_tg_channels() + fetch_search_universities()
+    print(f"Найдено кандидатов до проверки Gemini: {len(candidates)}")
 
     for url, text in candidates:
         uid = hashlib.md5(url.encode()).hexdigest()
@@ -175,7 +214,7 @@ def main():
         try:
             append_to_sheets(result)
         except Exception as e:
-            print(f"Ошибка записи в Google Sheets: {e}")
+            print(f"Ошибка Google Sheets: {e}")
 
         send_telegram(result)
 
