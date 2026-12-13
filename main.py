@@ -34,7 +34,7 @@ TOPIC_WORDS = (
 )
 
 TG_CHANNELS = [
-    "universityNeimark", "itmoru", "confsci", "ctfnews", "cybersec_events",
+    "universityNeimark", "itmoru", "taipanbyte", "confsci", "ctfnews", "cybersec_events",
     "iteventsrus", "itmeeting", "sevsu_live", "vernadskycfu",
     "kubstu_official", "sfedu_official", "mtuci_official",
 ]
