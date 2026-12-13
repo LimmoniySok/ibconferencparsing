@@ -251,4 +251,49 @@ def main():
         for t in recent_titles
     }
 
-    candidates = fetch
+    candidates = fetch_tg_channels() + fetch_aggregators() + fetch_search_universities()
+    print(f"Всего собрано кандидатов до проверки Gemini: {len(candidates)}")
+
+    found_today = []
+
+    for url, text in candidates:
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        if url_hash in seen_urls:
+            continue
+
+        seen_urls.add(url_hash)
+        result = analyze_with_gemini(text, url, recent_titles)
+        if not result or not result.get("is_relevant") or result.get("is_duplicate"):
+            continue
+
+        title = result.get("title", "").strip()
+        date_str = result.get("date", "")
+        fp = make_title_fingerprint(title, date_str)
+        title_only_fp = hashlib.md5(re.sub(r"[^а-яa-z0-9]", "", title.lower())[:45].encode()).hexdigest()
+
+        if fp in seen_fingerprints or title_only_fp in seen_fingerprints:
+            print(f"Отсеян дубль из другого источника: {title}")
+            continue
+
+        seen_fingerprints.add(fp)
+        seen_fingerprints.add(title_only_fp)
+        recent_titles.append(f"{title} ({date_str}, {result.get('city', '')})")
+
+        found_today.append(result)
+        total_found += 1
+
+        try:
+            append_to_sheets(result)
+        except Exception as e:
+            print(f"Ошибка записи в Google Sheets: {e}")
+
+    send_daily_report(found_today, total_found)
+
+    state["urls"] = sorted(list(seen_urls))
+    state["titles"] = recent_titles
+    state["total_found"] = total_found
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
