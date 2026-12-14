@@ -2,11 +2,20 @@ name: Daily IB Conferences Parser
 
 on:
   schedule:
-    - cron: '0 13 * * *'  # Запуск каждый день в 16:00 по МСК (13:00 UTC)
-  workflow_dispatch:      # Кнопка ручного запуска для проверки
+    # 3 запуска в сутки с шагом 8 часов, привязано к 16:00 MSK
+    # 05:00 UTC = 08:00 MSK
+    # 13:00 UTC = 16:00 MSK
+    # 21:00 UTC = 00:00 MSK
+    - cron: '0 5,13,21 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+# Защита от одновременного запуска (если один прогон задержался)
+concurrency:
+  group: ib-parser
+  cancel-in-progress: false
 
 jobs:
   run-parser:
@@ -14,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
