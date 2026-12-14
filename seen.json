@@ -2,11 +2,15 @@
   "urls": [
     "0054c1d7ca0c2992b840766be3001dc8",
     "013fcf1aa21f6a8947f3d013ef1dff82",
+    "0257c73a13e2d79e3f54f719ae783b8c",
     "04fef963febbc315814fd9240ee6530b",
     "06acfeabb1c1badb422b8da2d330d6b2",
     "07cdfd1d86d3feadb961e6d81892fb92",
     "08dfbb5a5620468a599b631c4d0bf761",
     "17c2623ae597b8812c80eab281a0bf73",
+    "1df1f8d059fd638c1d783664751d6a36",
+    "1e271dc4417e1de6751e58588ab617c4",
+    "247d783811a5819c843a2d2b4e1a3c3e",
     "2a1ec6298de33902df1b53288c34cea2",
     "2c57c401e5db0557aaff5f285a1e49fd",
     "2fb216f353d765344fc5426eac689e40",
@@ -19,11 +23,16 @@
     "42ba5211a9349331ab6c1f28d68fa3e9",
     "443d6ef1fa83aafd7f2928d9eabcae1e",
     "44dc3ddaecad49864bc4d48bc6f429d8",
+    "46e41f9a3dcfd1e288c065bd0700b544",
     "4a3599fce6d2667d794d12708d2854d0",
     "522619e8ab3467a52e333eda4ea4f738",
     "55d518910cab98ecb835dbfa10d5a557",
     "55d79d29f6dc8d76d555e13d39bd9a39",
+    "58c1905df8e772ad3c0bc6386c86e487",
+    "59cebb18be3fbdbaa9288ed4d88db1d4",
     "5cc7939964ae1dd0d010d07783dcc043",
+    "78da8e77a127906474e9a09217f29949",
+    "79ae315967c6b0b78b23c4bce1955e3b",
     "7e66011152893247a49d5591e3fcecb7",
     "80374bab61dcf154c2fce20e5f16d9a2",
     "85edf5b6ae861eb8e86f0e3399d23223",
@@ -31,6 +40,10 @@
     "8893e98996a57cfdd8d1adbd827285ff",
     "98ce9e0148cc6ff3432850794dec1dfa",
     "98f70ff32e8764dc95f7b9b8f7ed18b4",
+    "9d30add65e62f600d42a368520a1cb81",
+    "a5e623c416c3a7bcd49cb89ce8ff4c19",
+    "a7b1a5c2934436f6da898cf34dc2bb0d",
+    "aa612983b84f8e311b66c801bbc49c9d",
     "abf89c1963861378d8a5c869b098952d",
     "b126bb5549f596c474cbda3d559590f9",
     "b4e681630fc61f28f347020d05e899ad",
@@ -53,13 +66,15 @@
     "f2019259b3416cd80482f2badbb4a027",
     "f2be790711f17a250f65ce3071992b82",
     "f5c44b0c0f4ddb96cfad57e991efd597",
+    "f78a2ffd703655d456c68bbc08bede7b",
     "f859dd19382ccc4fc3f0370f0aee9ee2",
     "f9ff351e73c97fe2041acd48e8ba6864",
     "fdde00b2c07a4388297ca1d4cc5654c4"
   ],
   "titles": [
     "CTF-дайджест: состязания по кибербезопасности до конца года (13.12.2026 - 03.01.2027, Москва / Онлайн)",
-    "New Year CSF CTF (20.12.2026, Воронеж)"
+    "New Year CSF CTF (20.12.2026, Воронеж)",
+    "Лига ЦТФ — Всероссийская лига по кибербезопасности (19.12.2026 - май 2027, Москва / Онлайн)"
   ],
-  "total_found": 2
+  "total_found": 3
 }
