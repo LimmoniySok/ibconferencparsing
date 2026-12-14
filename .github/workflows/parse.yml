@@ -32,7 +32,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install httpx beautifulsoup4 google-genai gspread ddgs
+        run: pip install httpx beautifulsoup4 google-genai gspread ddgs python-telegram-bot
 
       - name: Run parser
         env:
